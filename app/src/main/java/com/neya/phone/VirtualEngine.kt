@@ -2,76 +2,77 @@ package com.neya.phone
 
 import android.app.Activity
 import android.content.Context
-import android.content.Intent
 import android.graphics.drawable.Drawable
-import android.net.Uri
-import android.os.Build
-import android.provider.Settings
-import androidx.core.content.FileProvider
+import top.niunaijun.blackbox.BlackBoxCore
 import java.io.File
 
-/**
- * Engine abstraction. Everything the UI needs from a "virtual phone" goes through here, so a real
- * sandbox engine (BlackBox / VirtualApp style) can be plugged in later without touching the UI.
- */
+/** Everything the UI needs from the virtual phone. */
 interface VirtualEngine {
     val name: String
 
-    /** True only when apps really run inside a sandbox with an emulated su binary. */
+    /** True when apps run inside the sandbox with the emulated su layer. */
     val rootSupported: Boolean
 
-    /** Returns an error message, or null on success. */
+    /** Installs the app INSIDE the virtual phone. Returns an error message or null. */
+    fun install(context: Context, app: VirtualApp): String?
+
+    /** Opens the app INSIDE the virtual phone. Returns an error message or null. */
     fun launch(activity: Activity, app: VirtualApp): String?
+
+    fun uninstall(app: VirtualApp)
 
     fun loadIcon(context: Context, app: VirtualApp): Drawable?
 }
 
-/**
- * Compat engine: no sandbox. Imported apps are opened on the real phone
- * (APKs that are not installed yet are handed to the system installer first).
- */
-class CompatEngine : VirtualEngine {
-    override val name = "Compat (launcher mode, no sandbox)"
-    override val rootSupported = false
+/** Real sandbox engine (BlackBox core) with the built-in fake-su root layer. */
+class BoxEngine : VirtualEngine {
+    private val userId = 0
 
-    private fun installed(c: Context, pkg: String): Boolean =
-        try {
-            c.packageManager.getPackageInfo(pkg, 0)
-            true
-        } catch (e: Exception) {
-            false
+    override val name = "NEYA Virtual Engine (BlackBox core)"
+    override val rootSupported = true
+
+    private fun core(): BlackBoxCore = BlackBoxCore.get()
+
+    override fun install(context: Context, app: VirtualApp): String? {
+        return try {
+            val r = if (app.source == VirtualApp.SRC_APK && app.apkPath != null) {
+                core().installPackageAsUser(File(app.apkPath), userId)
+            } else {
+                core().installPackageAsUser(app.pkg, userId)
+            }
+            if (r.success) null else (r.msg ?: "Install failed")
+        } catch (e: Throwable) {
+            "Install failed: " + e.message
         }
+    }
 
     override fun launch(activity: Activity, app: VirtualApp): String? {
-        val pm = activity.packageManager
-        if (installed(activity, app.pkg)) {
-            val i = pm.getLaunchIntentForPackage(app.pkg)
-                ?: return "${app.label} has no launchable screen"
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            activity.startActivity(i)
-            return null
+        return try {
+            if (!core().isInstalled(app.pkg, userId)) {
+                return "${app.label} is not installed inside NEYA Phone. Remove it and import again."
+            }
+            if (core().launchApk(app.pkg, userId)) null else "Could not open ${app.label}"
+        } catch (e: Throwable) {
+            "Could not open ${app.label}: " + e.message
         }
-        val path = app.apkPath ?: return "${app.label} is not installed"
-        val f = File(path)
-        if (!f.exists()) return "APK file is missing, please import it again"
-        if (Build.VERSION.SDK_INT >= 26 && !pm.canRequestPackageInstalls()) {
-            activity.startActivity(
-                Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + activity.packageName))
-            )
-            return "Allow 'Install unknown apps' for NEYA Phone, then tap the app again"
+    }
+
+    override fun uninstall(app: VirtualApp) {
+        try {
+            core().uninstallPackageAsUser(app.pkg, userId)
+        } catch (e: Throwable) {
+            // ignore: app list entry is removed anyway
         }
-        val uri = FileProvider.getUriForFile(activity, activity.packageName + ".files", f)
-        val i = Intent(Intent.ACTION_VIEW)
-            .setDataAndType(uri, "application/vnd.android.package-archive")
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-        activity.startActivity(i)
-        return null
     }
 
     override fun loadIcon(context: Context, app: VirtualApp): Drawable? {
         try {
             val pm = context.packageManager
-            if (installed(context, app.pkg)) return pm.getApplicationIcon(app.pkg)
+            try {
+                return pm.getApplicationIcon(app.pkg)
+            } catch (e: Exception) {
+                // not installed on the real phone, read icon from the stored APK
+            }
             val p = app.apkPath ?: return null
             val pi = pm.getPackageArchiveInfo(p, 0) ?: return null
             val ai = pi.applicationInfo ?: return null

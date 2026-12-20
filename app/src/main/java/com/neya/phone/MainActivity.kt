@@ -44,7 +44,7 @@ class MainActivity : Activity() {
 
     private lateinit var root: FrameLayout
     private lateinit var store: AppStore
-    private val engine: VirtualEngine = CompatEngine()
+    private val engine: VirtualEngine = BoxEngine()
     private val io = Executors.newSingleThreadExecutor()
     private val ui = Handler(Looper.getMainLooper())
 
@@ -420,21 +420,14 @@ class MainActivity : Activity() {
     }
 
     private fun appMenu(app: VirtualApp) {
-        val items = arrayOf(
-            "Open",
-            if (app.root) "Revoke root access" else "Grant root access",
-            "Remove from NEYA Phone"
-        )
+        val items = arrayOf("Open", "Uninstall from NEYA Phone")
         AlertDialog.Builder(this, DLG)
             .setTitle(app.label)
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> launchApp(app)
                     1 -> {
-                        store.setRoot(app.pkg, !app.root)
-                        toast(if (app.root) "Root revoked" else "Root granted (takes effect with a sandbox engine)")
-                    }
-                    2 -> {
+                        io.execute { engine.uninstall(app) }
                         store.remove(app.pkg)
                         recents.removeAll { it.pkg == app.pkg }
                         refreshGrid()
@@ -476,15 +469,28 @@ class MainActivity : Activity() {
             .setTitle("Select apps to import")
             .setMultiChoiceItems(labels, checked) { _, i, c -> checked[i] = c }
             .setPositiveButton("Import") { _, _ ->
-                var n = 0
-                items.forEachIndexed { i, p ->
-                    if (checked[i]) {
-                        store.add(VirtualApp(p.second, p.first, null, VirtualApp.SRC_INSTALLED, false))
-                        n++
+                val chosen = items.filterIndexed { i, _ -> checked[i] }
+                toast("Installing " + chosen.size + " app(s) inside NEYA Phone...")
+                io.execute {
+                    var ok = 0
+                    var err: String? = null
+                    for (p in chosen) {
+                        val app = VirtualApp(p.second, p.first, null, VirtualApp.SRC_INSTALLED, true)
+                        val e = engine.install(this, app)
+                        if (e == null) {
+                            store.add(app)
+                            ok++
+                        } else {
+                            err = p.second + ": " + e
+                        }
+                    }
+                    ui.post {
+                        if (!isFinishing) {
+                            refreshGrid()
+                            toast(if (err == null) "$ok app(s) installed" else "$ok installed. $err")
+                        }
                     }
                 }
-                refreshGrid()
-                toast("$n app(s) imported")
             }
             .setNegativeButton("Cancel", null)
             .show()
@@ -542,8 +548,14 @@ class MainActivity : Activity() {
             val dest = File(dir, pi.packageName + ".apk")
             if (dest.exists()) dest.delete()
             tmp.renameTo(dest)
-            store.add(VirtualApp(label, pi.packageName, dest.absolutePath, VirtualApp.SRC_APK, false))
-            "Imported: $label"
+            val app = VirtualApp(label, pi.packageName, dest.absolutePath, VirtualApp.SRC_APK, true)
+            val e = engine.install(this, app)
+            if (e != null) {
+                dest.delete()
+                return "Install failed: $e"
+            }
+            store.add(app)
+            "Installed inside NEYA Phone: $label"
         } catch (e: Throwable) {
             "Import failed: " + e.message
         }
@@ -637,32 +649,27 @@ class MainActivity : Activity() {
 
     private fun openSuperuser() {
         openScreen(page("Superuser") { col ->
-            if (engine.rootSupported) {
-                col.addView(note("Virtual root: ACTIVE", "#66BB6A"))
-            } else {
-                col.addView(
-                    note(
-                        "Virtual root: NOT ACTIVE in this build.\n" +
-                                "Engine: " + engine.name + "\n\n" +
-                                "Imported apps currently open on your real phone, so they do not get root. " +
-                                "Real sandboxed root needs a virtual engine to be plugged in (see README).",
-                        "#FFB74D"
-                    )
+            col.addView(
+                note(
+                    "Emulated root: ENABLED\n" +
+                            "Every app inside NEYA Phone sees a working su binary " +
+                            "(/system/xbin/su, /system/bin/su, /sbin/su). Your real phone is not rooted or changed.",
+                    "#66BB6A"
                 )
-            }
+            )
+            col.addView(
+                note(
+                    "Limit: this is an emulated su that runs commands with the app's own permissions " +
+                            "inside the sandbox. It satisfies root checks and shell commands, " +
+                            "but it cannot give real uid 0 or touch the real system partition."
+                )
+            )
             val apps = store.list()
             if (apps.isEmpty()) {
-                col.addView(note("No imported apps yet."))
-            }
-            for (app in apps) {
-                val sw = Switch(this)
-                sw.text = app.label
-                sw.setTextColor(Color.WHITE)
-                sw.isChecked = app.root
-                sw.setOnCheckedChangeListener { _, c -> store.setRoot(app.pkg, c) }
-                val lp = LinearLayout.LayoutParams(MATCH, WRAP)
-                lp.topMargin = dp(12)
-                col.addView(sw, lp)
+                col.addView(note("No apps installed yet. Tap Import App (+) on the home screen."))
+            } else {
+                col.addView(note("Root granted to:", "#FFFFFF"))
+                for (app in apps) col.addView(row(app.label + "   \u2713") { })
             }
         })
     }
@@ -680,7 +687,7 @@ class MainActivity : Activity() {
                             "Android " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ")\n" +
                             "RAM: " + free + " MB free of " + total + " MB\n" +
                             "Engine: " + engine.name + "\n" +
-                            "Imported apps: " + store.list().size,
+                            "Installed apps: " + store.list().size,
                     "#FFFFFF"
                 )
             )

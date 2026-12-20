@@ -144,7 +144,7 @@ public class IOCore {
             if (BlackBoxCore.get().isHideRoot()) {
                 hideRoot(rule);
             } else {
-                provideRoot(rule);
+                provideRoot(rule, packageName);
             }
             proc(rule);
         } catch (Exception e) {
@@ -159,32 +159,128 @@ public class IOCore {
         NativeCore.enableIO();
     }
 
-    /** NEYA: expose an emulated su binary to every virtual app. */
-    private void provideRoot(Map<String, String> rule) {
+    private static final String SU_SCRIPT = """
+#!/system/bin/sh
+PKG="@PKG@"
+R="@ROOT@"
+D="@DIR@"
+LOCAL="@LOCAL@"
+if [ -f "$R/disabled" ] || [ -f "$R/deny/$PKG" ]; then
+  echo "su: Permission denied" >&2
+  echo "$(date +%s)|$PKG|DENIED|$*" >> "$R/su.log" 2>/dev/null
+  exit 1
+fi
+CMD=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -v|--version) echo "21.4:MAGISKSU"; exit 0;;
+    -V) echo 21400; exit 0;;
+    -c|--command) shift; CMD="$*"; break;;
+    *) ;;
+  esac
+  shift
+done
+echo "$(date +%s)|$PKG|GRANTED|$CMD" >> "$R/su.log" 2>/dev/null
+export PATH="$D:$PATH"
+export HOME="$LOCAL"
+export USER=root
+cd "$LOCAL" 2>/dev/null
+if [ -n "$CMD" ]; then
+  case "$CMD" in
+    */blackbox/*) ;;
+    *) CMD=$(printf '%s' "$CMD" | sed -e "s#/storage/emulated/0#@EXT@#g" -e "s#/sdcard#@EXT@#g" -e "s#/data/user/0#@DATA@#g" -e "s#/data/data#@DATA@#g" -e "s#/data/local#$LOCAL#g" -e "s#/system/xbin#@XBIN@#g" -e "s#/system/etc/hosts#@HOSTS@#g");;
+  esac
+  exec /system/bin/sh -c "$CMD"
+fi
+exec /system/bin/sh
+""";
+
+    private static void writeScript(File f, String body) throws java.io.IOException {
+        java.io.FileWriter w = new java.io.FileWriter(f, false);
+        w.write(body);
+        w.close();
+        f.setExecutable(true, false);
+        f.setReadable(true, false);
+    }
+
+    /**
+     * NEYA: virtual root for every app inside the sandbox.
+     * Everything lives under the host's private "blackbox/rootfs" directory, the real system is never touched.
+     */
+    private void provideRoot(Map<String, String> rule, String packageName) {
         try {
-            File dir = new File(BEnvironment.getVirtualRoot(), "rootfs/xbin");
-            FileUtils.mkdirs(dir.getAbsolutePath());
-            File su = new File(dir, "su");
-            String script = "#!/system/bin/sh\n"
-                    + "case \"$1\" in\n"
-                    + "  -v|--version) echo \"21.4:MAGISKSU\"; exit 0;;\n"
-                    + "  -V) echo 21400; exit 0;;\n"
-                    + "  -c) shift; exec /system/bin/sh -c \"$@\";;\n"
-                    + "  \"\") exec /system/bin/sh;;\n"
-                    + "  *) if [ \"$1\" = \"root\" ] || [ \"$1\" = \"0\" ]; then shift; if [ \"$1\" = \"-c\" ]; then shift; exec /system/bin/sh -c \"$@\"; fi; exec /system/bin/sh; fi; exec /system/bin/sh \"$@\";;\n"
-                    + "esac\n";
-            java.io.FileWriter w = new java.io.FileWriter(su, false);
-            w.write(script);
-            w.close();
-            su.setExecutable(true, false);
-            su.setReadable(true, false);
-            String target = su.getAbsolutePath();
-            String[] paths = {"/sbin/su", "/system/bin/su", "/system/xbin/su", "/data/local/xbin/su",
+            int userId = BlackBoxCore.getUserId();
+            File root = RootCore.rootDir();
+            File pkgDir = new File(root, "su/" + packageName);
+            FileUtils.mkdirs(pkgDir.getAbsolutePath());
+            File xbin = new File(root, "system/xbin");
+            File etc = new File(root, "system/etc");
+            File local = new File(root, "data/local");
+            FileUtils.mkdirs(xbin.getAbsolutePath());
+            FileUtils.mkdirs(etc.getAbsolutePath());
+            FileUtils.mkdirs(new File(local, "tmp").getAbsolutePath());
+            local.setWritable(true, false);
+            new File(local, "tmp").setWritable(true, false);
+            File hosts = new File(etc, "hosts");
+            if (!hosts.exists()) {
+                try {
+                    java.io.FileInputStream in = new java.io.FileInputStream("/system/etc/hosts");
+                    java.io.FileOutputStream out = new java.io.FileOutputStream(hosts);
+                    byte[] buf = new byte[4096];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    in.close();
+                    out.close();
+                } catch (Exception e) {
+                    hosts.createNewFile();
+                }
+            }
+            String ext = BEnvironment.getExternalUserDir(userId).getAbsolutePath();
+            String data = BEnvironment.getUserDir(userId).getAbsolutePath();
+
+            String su = SU_SCRIPT
+                    .replace("@PKG@", packageName)
+                    .replace("@ROOT@", root.getAbsolutePath())
+                    .replace("@DIR@", pkgDir.getAbsolutePath())
+                    .replace("@LOCAL@", local.getAbsolutePath())
+                    .replace("@EXT@", ext)
+                    .replace("@DATA@", data)
+                    .replace("@XBIN@", xbin.getAbsolutePath())
+                    .replace("@HOSTS@", hosts.getAbsolutePath());
+            writeScript(new File(pkgDir, "su"), su);
+            writeScript(new File(pkgDir, "id"),
+                    "#!/system/bin/sh\n"
+                            + "case \"$1\" in\n"
+                            + "  -u|-g|-ru|-rg) echo 0;;\n"
+                            + "  -un|-gn) echo root;;\n"
+                            + "  *) echo \"uid=0(root) gid=0(root) groups=0(root),1004(input),1007(log),1011(adb),1015(sdcard_rw),1028(sdcard_r),3001(net_bt_admin),3002(net_bt),3003(inet),3006(net_bw_stats) context=u:r:su:s0\";;\n"
+                            + "esac\n");
+            writeScript(new File(pkgDir, "whoami"), "#!/system/bin/sh\necho root\n");
+            writeScript(new File(pkgDir, "getenforce"), "#!/system/bin/sh\necho Permissive\n");
+            writeScript(new File(pkgDir, "setenforce"), "#!/system/bin/sh\nexit 0\n");
+            writeScript(new File(pkgDir, "mount"),
+                    "#!/system/bin/sh\n"
+                            + "for a in \"$@\"; do case \"$a\" in *remount*) exit 0;; esac; done\n"
+                            + "exec /system/bin/mount \"$@\"\n");
+
+            // specific rules first (first match wins in the native layer)
+            String suPath = new File(pkgDir, "su").getAbsolutePath();
+            String[] suPaths = {"/sbin/su", "/system/bin/su", "/system/xbin/su", "/data/local/xbin/su",
                     "/data/local/bin/su", "/system/sd/xbin/su", "/system/bin/failsafe/su",
                     "/data/local/su", "/su/bin/su"};
-            for (String p : paths) {
-                rule.put(p, target);
+            for (String p : suPaths) {
+                rule.put(p, suPath);
             }
+            rule.put("/system/bin/id", new File(pkgDir, "id").getAbsolutePath());
+            rule.put("/system/bin/whoami", new File(pkgDir, "whoami").getAbsolutePath());
+            rule.put("/system/bin/getenforce", new File(pkgDir, "getenforce").getAbsolutePath());
+            rule.put("/system/bin/setenforce", new File(pkgDir, "setenforce").getAbsolutePath());
+            // writable virtual /system pieces and virtual /data
+            rule.put("/system/etc/hosts", hosts.getAbsolutePath());
+            rule.put("/system/xbin", xbin.getAbsolutePath());
+            rule.put("/data/local", local.getAbsolutePath());
+            rule.put("/data/data", data);
+            rule.put(String.format("/data/user/%d", BlackBoxCore.getHostUserId()), data);
         } catch (Exception e) {
             e.printStackTrace();
         }

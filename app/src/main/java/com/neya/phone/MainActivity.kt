@@ -32,6 +32,7 @@ import android.widget.TextClock
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
+import top.niunaijun.blackbox.core.RootCore
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
@@ -648,29 +649,85 @@ class MainActivity : Activity() {
     }
 
     private fun openSuperuser() {
+        val log = RootCore.readLog()
+        val count = HashMap<String, Int>()
+        val last = HashMap<String, Long>()
+        val denied = HashMap<String, Int>()
+        for (l in log) {
+            val p = l.split("|", limit = 4)
+            if (p.size < 3) continue
+            val ts = p[0].toLongOrNull() ?: 0L
+            if (p[2] == "GRANTED") {
+                count[p[1]] = (count[p[1]] ?: 0) + 1
+                last[p[1]] = ts
+            } else {
+                denied[p[1]] = (denied[p[1]] ?: 0) + 1
+            }
+        }
+        val fmt = java.text.SimpleDateFormat("dd MMM HH:mm", java.util.Locale.getDefault())
         openScreen(page("Superuser") { col ->
+            val master = Switch(this)
+            master.text = "Superuser enabled (all apps)"
+            master.setTextColor(Color.WHITE)
+            master.textSize = 16f
+            master.isChecked = RootCore.isGlobalEnabled()
+            master.setOnCheckedChangeListener { _, c -> RootCore.setGlobalEnabled(c) }
+            val mlp = LinearLayout.LayoutParams(MATCH, WRAP)
+            mlp.topMargin = dp(16)
+            col.addView(master, mlp)
+
             col.addView(
                 note(
-                    "Emulated root: ENABLED\n" +
-                            "Every app inside NEYA Phone sees a working su binary " +
-                            "(/system/xbin/su, /system/bin/su, /sbin/su). Your real phone is not rooted or changed.",
+                    "Virtual root: every app you install inside NEYA Phone gets root automatically. " +
+                            "It sees a working su, root id, writable virtual /system/xbin, /system/etc/hosts, " +
+                            "/data/local and /data/data. Switch an app off below to deny it.",
                     "#66BB6A"
                 )
             )
             col.addView(
                 note(
-                    "Limit: this is an emulated su that runs commands with the app's own permissions " +
-                            "inside the sandbox. It satisfies root checks and shell commands, " +
-                            "but it cannot give real uid 0 or touch the real system partition."
+                    "Real phone protection: all of this lives in NEYA Phone's private folder. " +
+                            "Your real /system, real apps and real files are not changed. " +
+                            "Root is emulated: commands run with the app's own Android permission, " +
+                            "so real uid 0 is not possible.",
+                    "#FFB74D"
                 )
             )
+
             val apps = store.list()
+            col.addView(note("Apps", "#FFFFFF"))
             if (apps.isEmpty()) {
                 col.addView(note("No apps installed yet. Tap Import App (+) on the home screen."))
-            } else {
-                col.addView(note("Root granted to:", "#FFFFFF"))
-                for (app in apps) col.addView(row(app.label + "   \u2713") { })
             }
+            for (app in apps) {
+                val n = count[app.pkg] ?: 0
+                val d = denied[app.pkg] ?: 0
+                val info = if (n == 0 && d == 0) "No root request yet"
+                else "Last used " + fmt.format(java.util.Date((last[app.pkg] ?: 0L) * 1000L)) +
+                        " | " + n + " granted" + (if (d > 0) ", $d denied" else "")
+                val sw = Switch(this)
+                sw.text = app.label + "\n" + info
+                sw.setTextColor(Color.WHITE)
+                sw.isChecked = RootCore.isGranted(app.pkg)
+                sw.setOnCheckedChangeListener { _, c -> RootCore.setGranted(app.pkg, c) }
+                val lp = LinearLayout.LayoutParams(MATCH, WRAP)
+                lp.topMargin = dp(14)
+                col.addView(sw, lp)
+            }
+
+            col.addView(note("Recent requests", "#FFFFFF"))
+            val recent = log.takeLast(8).reversed()
+            if (recent.isEmpty()) col.addView(note("None"))
+            for (l in recent) {
+                val p = l.split("|", limit = 4)
+                if (p.size < 4) continue
+                val t = fmt.format(java.util.Date((p[0].toLongOrNull() ?: 0L) * 1000L))
+                col.addView(note(t + "  " + p[1] + "  " + p[2] + "\n" + p[3].take(80)))
+            }
+            col.addView(row("Clear log") {
+                RootCore.clearLog()
+                openSuperuser()
+            })
         })
     }
 
